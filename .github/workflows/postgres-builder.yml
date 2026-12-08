@@ -1,4 +1,4 @@
-name: PostgreSQL Extension Image Builder
+name: PostgreSQL Image Builder
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/kyxie/postgres
-      IMAGE_TAG: 17.11-alpine3.24-pgvector0.8.7
+      IMAGE_TAG: 17.11-alpine3.24-r1
 
     steps:
       - name: Checkout Context
@@ -45,5 +45,5 @@ jobs:
           push: true
           tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=postgres-extensions
-          cache-to: type=gha,mode=max,scope=postgres-extensions
+          cache-from: type=gha,scope=postgres
+          cache-to: type=gha,mode=max,scope=postgres

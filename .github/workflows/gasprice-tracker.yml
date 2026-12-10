@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   run-gas-price-script:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     environment: Gas price
     defaults:

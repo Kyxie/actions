@@ -1,0 +1,25 @@
+set shell := ["bash", "-euc"]
+
+# List Gas Price commands.
+default:
+    @just --list
+
+# Build the Gas Price image locally.
+build:
+    docker build --tag gas-price:local .
+
+# Run the local Gas Price image once with .env.
+run:
+    docker run --rm --env-file .env gas-price:local
+
+# Publish a patch release by default.
+release bump="patch":
+    bash scripts/release.sh {{quote(bump)}}
+
+# Publish a minor release.
+minor:
+    bash scripts/release.sh minor
+
+# Publish a major release.
+major:
+    bash scripts/release.sh major

@@ -11,14 +11,20 @@ RUN unzip -q /tmp/noname.full.zip -d /srv/noname \
     && test -d /srv/noname/image \
     && test -d /srv/noname/audio
 
-FROM caddy:2.11.9-alpine AS caddy-binary
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24 AS web-build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src
+COPY web.go web_test.go ./
+RUN go test web.go web_test.go \
+    && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/noname-web web.go
 
 FROM alpine:3.24.2 AS web
-COPY --from=caddy-binary /usr/bin/caddy /usr/bin/caddy
+COPY --from=web-build /out/noname-web /usr/local/bin/noname-web
 COPY --from=release /srv/noname /srv/noname
 USER 65534:65534
 EXPOSE 8080
-CMD ["caddy", "file-server", "--listen", ":8080", "--root", "/srv/noname"]
+CMD ["noname-web"]
 
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS lobby-build
 ENV CI=true

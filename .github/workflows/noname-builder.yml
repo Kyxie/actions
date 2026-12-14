@@ -1,0 +1,130 @@
+name: noname-builder
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: noname-builder
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      checksum: ${{ steps.release.outputs.checksum }}
+      commit: ${{ steps.release.outputs.commit }}
+      cache_key: ${{ steps.release.outputs.cache_key }}
+      published: ${{ steps.published.outputs.cache-hit }}
+    steps:
+      - name: Resolve latest upstream release
+        id: release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const upstream = { owner: 'libnoname', repo: 'noname' };
+            const { data: release } = await github.rest.repos.getLatestRelease(upstream);
+            const tag = release.tag_name;
+            if (!/^v\d+(\.\d+){2,}$/.test(tag) || release.draft || release.prerelease) {
+              throw new Error('Expected a stable Noname release tag');
+            }
+
+            const archive = release.assets.find(asset => asset.name === 'noname.full.zip');
+            const digest = /^sha256:([a-f0-9]{64})$/.exec(archive?.digest ?? '');
+            if (!digest) {
+              throw new Error('The upstream release is missing a SHA-256 digest for noname.full.zip');
+            }
+
+            const { data: commit } = await github.rest.repos.getCommit({ ...upstream, ref: tag });
+            core.setOutput('tag', tag);
+            core.setOutput('checksum', digest[1]);
+            core.setOutput('commit', commit.sha);
+            core.setOutput('cache_key', 'noname-images-' + tag + '-' + commit.sha + '-' + digest[1]);
+
+      - name: Check successful publications
+        id: published
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/noname-release
+          key: ${{ steps.release.outputs.cache_key }}
+          lookup-only: true
+
+  build:
+    needs: check
+    if: needs.check.outputs.published != 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    env:
+      NONAME_VERSION: ${{ needs.check.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out upstream lobby
+        uses: actions/checkout@v4
+        with:
+          repository: libnoname/noname
+          ref: ${{ needs.check.outputs.commit }}
+          path: noname-upstream
+          sparse-checkout: packages/server
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish web image
+        uses: docker/build-push-action@v5
+        with:
+          context: noname
+          target: web
+          build-args: |
+            NONAME_VERSION=${{ env.NONAME_VERSION }}
+            NONAME_FULL_SHA256=${{ needs.check.outputs.checksum }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/kyxie/noname:${{ env.NONAME_VERSION }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=noname-web
+          cache-to: type=gha,mode=max,scope=noname-web
+
+      - name: Publish lobby image
+        uses: docker/build-push-action@v5
+        with:
+          context: noname
+          target: lobby
+          build-contexts: upstream=./noname-upstream
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/kyxie/noname-lobby:${{ env.NONAME_VERSION }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=noname-lobby
+          cache-to: type=gha,mode=max,scope=noname-lobby
+
+      - name: Record successful publication
+        if: needs.check.outputs.published != 'true'
+        run: printf '%s\n' "$NONAME_VERSION" > /tmp/noname-release
+
+      - name: Save publication record
+        if: needs.check.outputs.published != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/noname-release
+          key: ${{ needs.check.outputs.cache_key }}

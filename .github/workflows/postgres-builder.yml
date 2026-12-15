@@ -1,4 +1,4 @@
-name: PostgreSQL Image Builder
+name: postgres-builder
 
 on:
   workflow_dispatch:

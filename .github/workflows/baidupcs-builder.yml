@@ -1,4 +1,4 @@
-name: BaiduPCS Builder
+name: baidupcs-builder
 
 on:
   schedule:

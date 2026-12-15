@@ -1,4 +1,4 @@
-name: OpenWrt Builder
+name: openwrt-builder
 
 on:
   schedule:

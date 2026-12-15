@@ -4,7 +4,7 @@ This directory republishes the official `postgres:17.11-alpine3.24` image as `gh
 
 ## Build
 
-Run the [`PostgreSQL Image Builder`](../.github/workflows/postgres-builder.yml) workflow manually in GitHub Actions. It publishes the fixed tag for `linux/amd64` and `linux/arm64`. The workflow has no scheduled update checker. Update the Dockerfile base tag and workflow image tag together when selecting a new PostgreSQL release.
+Run the [`postgres-builder`](../.github/workflows/postgres-builder.yml) workflow manually in GitHub Actions. It publishes the fixed tag for `linux/amd64` and `linux/arm64`. The workflow has no scheduled update checker. Update the Dockerfile base tag and workflow image tag together when selecting a new PostgreSQL release.
 
 For a local build, run:
 

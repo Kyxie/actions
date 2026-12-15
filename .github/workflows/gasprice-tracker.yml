@@ -1,4 +1,4 @@
-name: Gas Price Tracker
+name: gasprice-tracker
 
 on:
   schedule:

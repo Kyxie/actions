@@ -1,4 +1,4 @@
-name: Menuconfig Generator
+name: menuconfig-generator
 
 on:
   workflow_dispatch:

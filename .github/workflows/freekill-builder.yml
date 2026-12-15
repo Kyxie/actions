@@ -1,0 +1,143 @@
+name: freekill-builder
+
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: freekill-builder
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      cache_key: ${{ steps.release.outputs.cache_key }}
+      published: ${{ steps.published.outputs.cache-hit }}
+    steps:
+      - name: Resolve latest upstream release
+        id: release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const upstream = { owner: 'Qsgs-Fans', repo: 'freekill-asio' };
+            const { data: release } = await github.rest.repos.getLatestRelease(upstream);
+            const tag = release.tag_name;
+            if (!/^v?\d+\.\d+\.\d+$/.test(tag) || release.draft || release.prerelease) {
+              throw new Error('Expected a stable FreeKill server release tag');
+            }
+
+            const { data: commit } = await github.rest.repos.getCommit({ ...upstream, ref: tag });
+            core.setOutput('tag', 'v' + tag.replace(/^v/, ''));
+            core.setOutput('commit', commit.sha);
+            core.setOutput('cache_key', 'freekill-image-' + tag + '-' + commit.sha);
+
+      - name: Check successful publications
+        id: published
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/freekill-release
+          key: ${{ steps.release.outputs.cache_key }}
+          lookup-only: true
+
+  build:
+    needs: check
+    if: needs.check.outputs.published != 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/kyxie/freekill
+      IMAGE_TAG: ${{ needs.check.outputs.tag }}
+      UPSTREAM_SOURCE: https://github.com/Qsgs-Fans/freekill-asio.git#${{ needs.check.outputs.commit }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pinned FreeKill packages
+        run: sh freekill/fetch-packages.sh "$RUNNER_TEMP/freekill-packages"
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image for the startup check
+        uses: docker/build-push-action@v5
+        with:
+          context: freekill
+          build-contexts: |
+            upstream-server=${{ env.UPSTREAM_SOURCE }}
+            upstream-packages=${{ runner.temp }}/freekill-packages
+          platforms: linux/amd64
+          load: true
+          tags: freekill-smoke:local
+          cache-from: type=gha,scope=freekill
+
+      - name: Check server startup
+        shell: bash
+        run: |
+          docker run -di --init --name freekill-smoke \
+            --publish 127.0.0.1::9527/tcp freekill-smoke:local
+          trap 'docker logs freekill-smoke; docker rm -f freekill-smoke >/dev/null' EXIT
+          address=$(docker port freekill-smoke 9527/tcp)
+          port=${address##*:}
+          for attempt in {1..15}; do
+            if (echo > "/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+              docker exec freekill-smoke test -s /data/server/users.db
+              docker exec freekill-smoke test -s /data/packages/packages.db
+              docker exec --workdir /data/packages/freekill-core freekill-smoke \
+                sh -ec 'lua5.4 lua/server/rpc/entry.lua </dev/null'
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish amd64 and arm64 image
+        uses: docker/build-push-action@v5
+        with:
+          context: freekill
+          build-contexts: |
+            upstream-server=${{ env.UPSTREAM_SOURCE }}
+            upstream-packages=${{ runner.temp }}/freekill-packages
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+          cache-from: type=gha,scope=freekill
+          cache-to: type=gha,mode=max,scope=freekill
+
+      - name: Record successful publication
+        if: needs.check.outputs.published != 'true'
+        run: printf '%s\n' "$IMAGE_TAG" > /tmp/freekill-release
+
+      - name: Save publication record
+        if: needs.check.outputs.published != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/freekill-release
+          key: ${{ needs.check.outputs.cache_key }}

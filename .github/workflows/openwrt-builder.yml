@@ -1,6 +1,8 @@
 name: OpenWrt Builder
 
 on:
+  schedule:
+    - cron: "0 0 10 * *"
   repository_dispatch:
   workflow_dispatch:
   push:
@@ -23,15 +25,49 @@ env:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.upstream.outputs.commit }}
+      cache_key: ${{ steps.upstream.outputs.cache_key }}
+      published: ${{ steps.published.outputs.cache-hit }}
+    steps:
+      - name: Resolve upstream commit
+        id: upstream
+        shell: bash
+        run: |
+          commit=$(git ls-remote --exit-code "$REPO_URL" "refs/heads/$REPO_BRANCH" | cut -f1)
+          printf 'commit=%s\ncache_key=openwrt-firmware-%s\n' "$commit" "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Check successful publications
+        id: published
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/openwrt-release
+          key: ${{ steps.upstream.outputs.cache_key }}
+          lookup-only: true
+
   build:
+    needs: check
+    if: needs.check.outputs.published != 'true' || github.event_name != 'schedule'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: write
+    env:
+      UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@main
+        with:
+          persist-credentials: false
 
       - name: Clear storage space
         uses: jlumbroso/free-disk-space@main
@@ -61,7 +97,8 @@ jobs:
         working-directory: /workdir
         run: |
           df -hT $PWD
-          git clone $REPO_URL -b $REPO_BRANCH openwrt
+          git clone --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+          git -C openwrt checkout --detach "$UPSTREAM_COMMIT"
 
       - name: Load custom feeds
         run: |
@@ -135,34 +172,48 @@ jobs:
 
       - name: Generate release tag
         id: tag
-        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        if: env.UPLOAD_RELEASE == 'true'
         run: |
           echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
           touch release.txt
-          [ ${UPLOAD_GOFILE} = true && ${{ steps.gofile.outputs.url }} ] && echo "🔗 [GoFile](${{ steps.gofile.outputs.url }})" >> release.txt
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: Upload firmware to release
+        id: publish
         uses: softprops/action-gh-release@v2
-        if: steps.tag.outputs.status == 'success' && !cancelled()
+        if: steps.tag.outputs.status == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
           body_path: release.txt
           files: ${{ env.FIRMWARE }}/*
+          fail_on_unmatched_files: true
+
+      - name: Record successful publication
+        if: needs.check.outputs.published != 'true'
+        run: printf '%s\n' "$UPSTREAM_COMMIT" > /tmp/openwrt-release
+
+      - name: Save publication record
+        if: needs.check.outputs.published != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/openwrt-release
+          key: ${{ needs.check.outputs.cache_key }}
 
       - name: Delete workflow runs
         uses: Mattraks/delete-workflow-runs@main
         with:
           retain_days: 0
           keep_minimum_runs: 2
+          delete_workflow_pattern: openwrt-builder.yml
 
       - name: Remove old Releases
         uses: dev-drprasad/delete-older-releases@master
-        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+        if: steps.publish.outcome == 'success'
         with:
           keep_latest: 3
           delete_tags: true
+          delete_tag_pattern: '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{4}$'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

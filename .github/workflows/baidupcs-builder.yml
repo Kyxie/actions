@@ -1,16 +1,13 @@
 name: BaiduPCS Builder
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        required: true
-        type: string
+  schedule:
+    - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Build image"
-        required: true
+        description: "Upstream release tag (defaults to the latest stable release)"
+        required: false
         type: string
 
 concurrency:
@@ -18,27 +15,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      cache_key: ${{ steps.release.outputs.cache_key }}
+      published: ${{ steps.published.outputs.cache-hit }}
+    steps:
+      - name: Resolve upstream release
+        id: release
+        uses: actions/github-script@v7
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        with:
+          script: |
+            let tag = process.env.REQUESTED_TAG;
+            if (!tag) {
+              const { data: release } = await github.rest.repos.getLatestRelease({
+                owner: 'qjfoidnh', repo: 'BaiduPCS-Go'
+              });
+              tag = release.tag_name;
+            }
+            if (!/^v?\d+\.\d+\.\d+$/.test(tag)) {
+              throw new Error('Expected a stable upstream release tag');
+            }
+            core.setOutput('tag', tag);
+            core.setOutput('cache_key', 'baidupcs-multiplatform-' + tag);
+
+      - name: Check successful publications
+        id: published
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/baidupcs-release
+          key: ${{ steps.release.outputs.cache_key }}
+          lookup-only: true
+
   build:
+    needs: check
+    if: needs.check.outputs.published != 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    env:
+      RELEASE_TAG: ${{ needs.check.outputs.tag }}
 
     steps:
       - name: Checkout Context
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Validate release tag
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'ERROR: Expected a stable upstream release tag' >&2
-            exit 1
-          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -63,9 +93,20 @@ jobs:
           cache-from: type=gha,scope=baidupcs
           cache-to: type=gha,mode=max,scope=baidupcs
           build-args: |
-            BPCS_VER=${{ inputs.tag }}
+            BPCS_VER=${{ env.RELEASE_TAG }}
           tags: |
-            ghcr.io/kyxie/baidupcs-go:${{ inputs.tag }}
+            ghcr.io/kyxie/baidupcs-go:${{ env.RELEASE_TAG }}
             ghcr.io/kyxie/baidupcs-go:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Record successful publication
+        if: needs.check.outputs.published != 'true'
+        run: printf '%s\n' "$RELEASE_TAG" > /tmp/baidupcs-release
+
+      - name: Save publication record
+        if: needs.check.outputs.published != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/baidupcs-release
+          key: ${{ needs.check.outputs.cache_key }}

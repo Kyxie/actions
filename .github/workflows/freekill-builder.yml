@@ -88,22 +88,46 @@ jobs:
       - name: Check server startup
         shell: bash
         run: |
-          docker run -di --init --name freekill-smoke \
-            --publish 127.0.0.1::9527/tcp freekill-smoke:local
-          trap 'docker logs freekill-smoke; docker rm -f freekill-smoke >/dev/null' EXIT
-          address=$(docker port freekill-smoke 9527/tcp)
-          port=${address##*:}
-          for attempt in {1..15}; do
-            if (echo > "/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-              docker exec freekill-smoke test -s /data/server/users.db
-              docker exec freekill-smoke test -s /data/packages/packages.db
-              docker exec --workdir /data/packages/freekill-core freekill-smoke \
-                sh -ec 'lua5.4 lua/server/rpc/entry.lua </dev/null'
+          container=$(docker run -di --init freekill-smoke:local)
+          cleanup() {
+            if (( $? != 0 )); then
+              docker inspect --format '{{json .State}}' "$container" || true
+              docker logs "$container" || true
+            fi
+            docker rm -f "$container" >/dev/null || true
+          }
+          trap cleanup EXIT
+
+          fail() {
+            printf '::error::%s\n' "$1"
+            exit 1
+          }
+
+          # Probe the server directly because Docker's published port can accept
+          # connections before the container is ready.
+          for attempt in {1..30}; do
+            if probe_error=$(docker exec "$container" lua5.4 -e '
+              local tcp = assert(require("socket").tcp())
+              tcp:settimeout(1)
+              assert(tcp:connect("127.0.0.1", 9527))
+              tcp:close()
+            ' 2>&1); then
+              docker exec "$container" test -s /data/server/users.db \
+                || fail 'users.db is missing or empty'
+              docker exec "$container" test -s /data/packages/packages.db \
+                || fail 'packages.db is missing or empty'
+              docker exec --workdir /data/packages/freekill-core "$container" \
+                sh -ec 'lua5.4 lua/server/rpc/entry.lua </dev/null' \
+                || fail 'FreeKill Lua RPC startup failed'
               exit 0
+            fi
+            if [[ $(docker inspect --format '{{.State.Running}}' "$container") != true ]]; then
+              fail 'FreeKill container exited before opening TCP port 9527'
             fi
             sleep 1
           done
-          exit 1
+          printf '%s\n' "$probe_error"
+          fail 'FreeKill did not open TCP port 9527'
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
